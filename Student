@@ -1,0 +1,1125 @@
+# student_routine_tracker.py
+# GUI-based Student Daily Routine Tracker
+# Features:
+# - Registration/Login with Mobile + OTP (simulated; pluggable to real SMS API)
+# - Profile: name, mobile, school, district, state, parent's name & profession
+# - Health tracking: Nutrition (meals & notes), Exercise, Sleep, Blood Pressure, Heart rate
+# - Add custom health parameters (numeric/text)
+# - Study tracking: Subject-wise hours and daily comments (add/remove subjects)
+# - Dashboard: Summaries + charts (if matplotlib available)
+# - Export: All data to CSV, Daily routine (by date) to CSV or PDF (if reportlab available)
+#
+# Optional packages:
+#   pip install matplotlib reportlab pandas openpyxl
+#
+# Author: M365 Copilot
+# Date: 2026-02-05
+
+import os
+import re
+import csv
+import sqlite3
+import random
+from datetime import datetime, date
+from twilio.rest import Client
+import tkinter as tk
+from tkinter import ttk, messagebox, filedialog, scrolledtext
+
+# Optional imports
+HAS_MPL = False
+HAS_RL = False
+HAS_PANDAS = False
+try:
+    import matplotlib
+    matplotlib.use("TkAgg")
+    from matplotlib.figure import Figure
+    from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+    HAS_MPL = True
+except Exception:
+    HAS_MPL = False
+
+try:
+    from reportlab.lib.pagesizes import A4
+    from reportlab.pdfgen import canvas as rl_canvas
+    from reportlab.lib.units import cm
+    HAS_RL = True
+except Exception:
+    HAS_RL = False
+
+try:
+    import pandas as pd
+    HAS_PANDAS = True
+except Exception:
+    HAS_PANDAS = False
+
+
+DB_FILE = "student_routine.db"
+
+
+def init_db():
+    conn = sqlite3.connect(DB_FILE)
+    cur = conn.cursor()
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS users (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        mobile TEXT NOT NULL UNIQUE,
+        school TEXT,
+        district TEXT,
+        state TEXT,
+        parent_name TEXT,
+        parent_profession TEXT,
+        created_at TEXT NOT NULL
+    )
+    """)
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS health_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL,
+        date TEXT NOT NULL,
+        nutrition_breakfast INTEGER DEFAULT 0,
+        nutrition_lunch INTEGER DEFAULT 0,
+        nutrition_dinner INTEGER DEFAULT 0,
+        nutrition_notes TEXT,
+        exercise_minutes INTEGER,
+        exercise_type TEXT,
+        sleep_hours REAL,
+        bp_systolic INTEGER,
+        bp_diastolic INTEGER,
+        heart_rate INTEGER,
+        UNIQUE(user_id, date)
+    )
+    """)
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS custom_parameters (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL,
+        name TEXT NOT NULL,
+        type TEXT NOT NULL CHECK(type IN ('numeric','text')),
+        UNIQUE(user_id, name)
+    )
+    """)
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS custom_values (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL,
+        date TEXT NOT NULL,
+        param_id INTEGER NOT NULL,
+        value TEXT
+    )
+    """)
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS subjects (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL,
+        name TEXT NOT NULL,
+        UNIQUE(user_id, name)
+    )
+    """)
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS study_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL,
+        date TEXT NOT NULL,
+        subject_id INTEGER NOT NULL,
+        hours REAL,
+        comments TEXT
+    )
+    """)
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_health_user_date ON health_logs(user_id, date)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_study_user_date ON study_logs(user_id, date)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_custom_user_date ON custom_values(user_id, date)")
+    conn.commit()
+    conn.close()
+
+
+def valid_mobile(m):
+    return re.fullmatch(r'[6-9]\d{9}', m or "") is not None
+
+
+def send_otp_via_sms(mobile, otp):
+    TWILIO_SID = os.getenv("TWILIO_SID")
+    TWILIO_TOKEN = os.getenv("TWILIO_TOKEN")
+    TWILIO_FROM = os.getenv("TWILIO_FROM")  # e.g., "+1XXXXXXXXXX"
+    if not (TWILIO_SID and TWILIO_TOKEN and TWILIO_FROM):
+        raise RuntimeError("Set TWILIO_SID, TWILIO_TOKEN, TWILIO_FROM environment variables")
+    client = Client(TWILIO_SID, TWILIO_TOKEN)
+    client.messages.create(
+        body=f"Your OTP is {otp}",
+        from_=TWILIO_FROM,
+        to=f"+91{mobile}"
+    )
+
+
+
+class AuthWindow(tk.Toplevel):
+    """
+    Registration/Login with Mobile + OTP workflow.
+    On success, sets self.user_id and destroys the window.
+    """
+    def __init__(self, master):
+        super().__init__(master)
+        self.title("Student Routine Tracker - Login / Registration")
+        self.geometry("520x560")
+        self.resizable(False, False)
+        self.transient(master)
+        self.grab_set()
+
+        self.otp_sent = None
+        self.otp_mobile = None
+        self.mode = tk.StringVar(value="login")  # "login" or "register"
+        self.user_id = None
+
+        self._build_ui()
+
+    def _build_ui(self):
+        frm_mode = ttk.Frame(self)
+        frm_mode.pack(fill="x", pady=8, padx=10)
+        ttk.Radiobutton(frm_mode, text="Existing User (Login)", variable=self.mode, value="login", command=self._render_mode).pack(side="left", padx=8)
+        ttk.Radiobutton(frm_mode, text="New User (Register)", variable=self.mode, value="register", command=self._render_mode).pack(side="left", padx=8)
+
+        self.frm_content = ttk.Frame(self)
+        self.frm_content.pack(fill="both", expand=True, padx=10, pady=10)
+
+        self._render_mode()
+
+    def _clear_frame(self, frame):
+        for w in frame.winfo_children():
+            w.destroy()
+
+    def _render_mode(self):
+        self._clear_frame(self.frm_content)
+        mode = self.mode.get()
+        if mode == "login":
+            self._render_login()
+        else:
+            self._render_register()
+
+    def _render_login(self):
+        ttk.Label(self.frm_content, text="Login with Mobile + OTP", font=("Segoe UI", 12, "bold")).pack(anchor="w", pady=(0, 10))
+
+        frm = ttk.Frame(self.frm_content)
+        frm.pack(fill="x", pady=5)
+
+        ttk.Label(frm, text="Mobile Number (+91):").grid(row=0, column=0, sticky="w")
+        self.login_mobile = ttk.Entry(frm)
+        self.login_mobile.grid(row=0, column=1, sticky="ew", padx=5)
+        frm.columnconfigure(1, weight=1)
+
+        btns = ttk.Frame(self.frm_content)
+        btns.pack(fill="x", pady=10)
+        ttk.Button(btns, text="Send OTP", command=self._login_send_otp).pack(side="left")
+        ttk.Button(btns, text="Quit", command=self.destroy).pack(side="right")
+
+        self.otp_frame = ttk.LabelFrame(self.frm_content, text="OTP Verification")
+        self.otp_frame.pack(fill="x", pady=10)
+        ttk.Label(self.otp_frame, text="Enter OTP:").grid(row=0, column=0, sticky="w")
+        self.login_otp = ttk.Entry(self.otp_frame)
+        self.login_otp.grid(row=0, column=1, sticky="ew", padx=5)
+        self.otp_frame.columnconfigure(1, weight=1)
+        ttk.Button(self.otp_frame, text="Verify & Continue", command=self._login_verify).grid(row=1, column=0, columnspan=2, pady=6)
+
+    def _login_send_otp(self):
+        mobile = (self.login_mobile.get() or "").strip()
+        if not valid_mobile(mobile):
+            messagebox.showerror("Invalid Mobile", "Please enter a valid 10-digit Indian mobile number starting with 6/7/8/9.")
+            return
+        conn = sqlite3.connect(DB_FILE)
+        cur = conn.cursor()
+        cur.execute("SELECT id FROM users WHERE mobile=?", (mobile,))
+        row = cur.fetchone()
+        conn.close()
+        if not row:
+            messagebox.showwarning("Not Registered", "This mobile is not registered yet. Switch to 'New User (Register)'.")
+            return
+        self.otp_sent = f"{random.randint(100000, 999999)}"
+        self.otp_mobile = mobile
+        send_otp_via_sms(mobile, self.otp_sent)
+
+    def _login_verify(self):
+        otp = (self.login_otp.get() or "").strip()
+        if not self.otp_sent:
+            messagebox.showwarning("No OTP", "Please click 'Send OTP' first.")
+            return
+        if otp != self.otp_sent:
+            messagebox.showerror("Invalid OTP", "The OTP entered is incorrect.")
+            return
+        # OTP ok - find user and continue
+        conn = sqlite3.connect(DB_FILE)
+        cur = conn.cursor()
+        cur.execute("SELECT id FROM users WHERE mobile=?", (self.otp_mobile,))
+        row = cur.fetchone()
+        conn.close()
+        if not row:
+            messagebox.showerror("Error", "User not found after OTP. Please try again.")
+            return
+        self.user_id = row[0]
+        messagebox.showinfo("Success", "Login successful!")
+        self.destroy()
+
+    def _render_register(self):
+        ttk.Label(self.frm_content, text="Register New Account", font=("Segoe UI", 12, "bold")).pack(anchor="w", pady=(0, 10))
+        form = ttk.Frame(self.frm_content)
+        form.pack(fill="x", pady=5)
+
+        labels = [
+            "Name", "Mobile (+91)", "School Name", "District", "State",
+            "Parent/Guardian Name", "Parent/Guardian Profession"
+        ]
+        self.reg_entries = {}
+        for i, lbl in enumerate(labels):
+            ttk.Label(form, text=f"{lbl}:").grid(row=i, column=0, sticky="w", pady=2)
+            ent = ttk.Entry(form)
+            ent.grid(row=i, column=1, sticky="ew", padx=5, pady=2)
+            self.reg_entries[lbl] = ent
+        form.columnconfigure(1, weight=1)
+
+        btns = ttk.Frame(self.frm_content)
+        btns.pack(fill="x", pady=10)
+        ttk.Button(btns, text="Send OTP", command=self._register_send_otp).pack(side="left")
+        ttk.Button(btns, text="Quit", command=self.destroy).pack(side="right")
+
+        self.otp_frame = ttk.LabelFrame(self.frm_content, text="OTP Verification")
+        self.otp_frame.pack(fill="x", pady=10)
+        ttk.Label(self.otp_frame, text="Enter OTP:").grid(row=0, column=0, sticky="w")
+        self.reg_otp = ttk.Entry(self.otp_frame)
+        self.reg_otp.grid(row=0, column=1, sticky="ew", padx=5)
+        self.otp_frame.columnconfigure(1, weight=1)
+        ttk.Button(self.otp_frame, text="Verify & Create Account", command=self._register_verify).grid(row=1, column=0, columnspan=2, pady=6)
+
+    def _register_send_otp(self):
+        name = (self.reg_entries["Name"].get() or "").strip()
+        mobile = (self.reg_entries["Mobile (+91)"].get() or "").strip()
+        if not name:
+            messagebox.showerror("Missing Name", "Please enter student's name.")
+            return
+        if not valid_mobile(mobile):
+            messagebox.showerror("Invalid Mobile", "Please enter a valid 10-digit Indian mobile number starting with 6/7/8/9.")
+            return
+
+        conn = sqlite3.connect(DB_FILE)
+        cur = conn.cursor()
+        cur.execute("SELECT id FROM users WHERE mobile=?", (mobile,))
+        exists = cur.fetchone()
+        conn.close()
+        if exists:
+            messagebox.showwarning("Already Registered", "This mobile is already registered. Switch to Login.")
+            return
+
+        self.otp_sent = f"{random.randint(100000, 999999)}"
+        self.otp_mobile = mobile
+        send_otp_via_sms(mobile, self.otp_sent)
+
+    def _register_verify(self):
+        otp = (self.reg_otp.get() or "").strip()
+        if not self.otp_sent:
+            messagebox.showwarning("No OTP", "Please click 'Send OTP' first.")
+            return
+        if otp != self.otp_sent:
+            messagebox.showerror("Invalid OTP", "The OTP entered is incorrect.")
+            return
+
+        # Save profile
+        name = (self.reg_entries["Name"].get() or "").strip()
+        mobile = (self.reg_entries["Mobile (+91)"].get() or "").strip()
+        school = (self.reg_entries["School Name"].get() or "").strip()
+        district = (self.reg_entries["District"].get() or "").strip()
+        state = (self.reg_entries["State"].get() or "").strip()
+        parent_name = (self.reg_entries["Parent/Guardian Name"].get() or "").strip()
+        parent_prof = (self.reg_entries["Parent/Guardian Profession"].get() or "").strip()
+        if not name or not valid_mobile(mobile):
+            messagebox.showerror("Invalid Data", "Please fill Name and valid Mobile.")
+            return
+
+        conn = sqlite3.connect(DB_FILE)
+        cur = conn.cursor()
+        cur.execute("""
+        INSERT INTO users(name, mobile, school, district, state, parent_name, parent_profession, created_at)
+        VALUES(?,?,?,?,?,?,?,?)
+        """, (name, mobile, school, district, state, parent_name, parent_prof, datetime.now().isoformat()))
+        conn.commit()
+        cur.execute("SELECT id FROM users WHERE mobile=?", (mobile,))
+        row = cur.fetchone()
+        conn.close()
+        self.user_id = row[0]
+        messagebox.showinfo("Success", "Registration complete!")
+        self.destroy()
+
+
+class RoutineApp(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("Student Daily Routine Tracker")
+        self.geometry("980x720")
+        self.minsize(960, 680)
+        self.conn = sqlite3.connect(DB_FILE)
+        self.user_id = None
+        self.user_profile = None
+        self.custom_params = []  # list of dicts: {id, name, type}
+        self.subjects = []       # list of dicts: {id, name}
+
+        # Bring auth window first
+        self.withdraw()
+        auth = AuthWindow(self)
+        self.wait_window(auth)
+        if not auth.user_id:
+            self.destroy()
+            return
+
+        self.user_id = auth.user_id
+        self.load_user_profile()
+        self.load_custom_params()
+        self.load_subjects()
+
+        self._build_ui()
+        self.deiconify()
+
+    # ---------- Data Loading ----------
+    def load_user_profile(self):
+        cur = self.conn.cursor()
+        cur.execute("SELECT id, name, mobile, school, district, state, parent_name, parent_profession FROM users WHERE id=?", (self.user_id,))
+        row = cur.fetchone()
+        if row:
+            self.user_profile = {
+                "id": row[0],
+                "name": row[1],
+                "mobile": row[2],
+                "school": row[3],
+                "district": row[4],
+                "state": row[5],
+                "parent_name": row[6],
+                "parent_profession": row[7],
+            }
+
+    def load_custom_params(self):
+        cur = self.conn.cursor()
+        cur.execute("SELECT id, name, type FROM custom_parameters WHERE user_id=? ORDER BY name", (self.user_id,))
+        self.custom_params = [{"id": r[0], "name": r[1], "type": r[2]} for r in cur.fetchall()]
+
+    def load_subjects(self):
+        cur = self.conn.cursor()
+        cur.execute("SELECT id, name FROM subjects WHERE user_id=? ORDER BY name", (self.user_id,))
+        self.subjects = [{"id": r[0], "name": r[1]} for r in cur.fetchall()]
+
+    # ---------- UI ----------
+    def _build_ui(self):
+        # Header with profile summary
+        header = ttk.Frame(self, padding=(8, 6))
+        header.pack(fill="x")
+        ttk.Label(header, text=f"Welcome, {self.user_profile['name']}  |  {self.user_profile['school'] or 'School: NA'}",
+                  font=("Segoe UI", 12, "bold")).pack(side="left")
+        ttk.Button(header, text="Edit Profile", command=self.open_profile_editor).pack(side="right", padx=6)
+
+        # Tabs
+        self.tabs = ttk.Notebook(self)
+        self.tabs.pack(fill="both", expand=True, padx=8, pady=8)
+
+        self.tab_health = ttk.Frame(self.tabs)
+        self.tab_study = ttk.Frame(self.tabs)
+        self.tab_dash = ttk.Frame(self.tabs)
+        self.tab_export = ttk.Frame(self.tabs)
+
+        self.tabs.add(self.tab_health, text="Health")
+        self.tabs.add(self.tab_study, text="Study")
+        self.tabs.add(self.tab_dash, text="Dashboard")
+        self.tabs.add(self.tab_export, text="Export/Download")
+
+        self.build_health_tab()
+        self.build_study_tab()
+        self.build_dashboard_tab()
+        self.build_export_tab()
+
+    # ---------- Profile Editor ----------
+    def open_profile_editor(self):
+        win = tk.Toplevel(self)
+        win.title("Edit Profile")
+        win.geometry("460x360")
+        frm = ttk.Frame(win, padding=10)
+        frm.pack(fill="both", expand=True)
+
+        fields = ["name", "mobile", "school", "district", "state", "parent_name", "parent_profession"]
+        labels = ["Name", "Mobile (+91)", "School", "District", "State", "Parent Name", "Parent Profession"]
+        entries = {}
+        for i, (f, lbl) in enumerate(zip(fields, labels)):
+            ttk.Label(frm, text=f"{lbl}:").grid(row=i, column=0, sticky="w", pady=4)
+            e = ttk.Entry(frm)
+            e.grid(row=i, column=1, sticky="ew", padx=5)
+            e.insert(0, self.user_profile.get(f) or "")
+            entries[f] = e
+        frm.columnconfigure(1, weight=1)
+
+        def save_profile():
+            name = entries["name"].get().strip()
+            mobile = entries["mobile"].get().strip()
+            if not name or not valid_mobile(mobile):
+                messagebox.showerror("Invalid", "Please enter a valid name and 10-digit mobile.")
+                return
+            cur = self.conn.cursor()
+            try:
+                cur.execute("""
+                    UPDATE users SET name=?, mobile=?, school=?, district=?, state=?, parent_name=?, parent_profession=?
+                    WHERE id=?
+                """, (name, mobile, entries["school"].get().strip(), entries["district"].get().strip(),
+                      entries["state"].get().strip(), entries["parent_name"].get().strip(),
+                      entries["parent_profession"].get().strip(), self.user_id))
+                self.conn.commit()
+            except sqlite3.IntegrityError:
+                messagebox.showerror("Mobile Exists", "This mobile is already attached to another account.")
+                return
+            self.load_user_profile()
+            messagebox.showinfo("Saved", "Profile updated successfully.")
+            win.destroy()
+
+        ttk.Button(frm, text="Save", command=save_profile).grid(row=len(fields), column=0, columnspan=2, pady=10)
+
+    # ---------- Health Tab ----------
+    def build_health_tab(self):
+        container = ttk.Frame(self.tab_health, padding=8)
+        container.pack(fill="both", expand=True)
+
+        # Date selector
+        frm_date = ttk.Frame(container)
+        frm_date.pack(fill="x")
+        ttk.Label(frm_date, text="Date (YYYY-MM-DD):").pack(side="left")
+        self.health_date = ttk.Entry(frm_date, width=15)
+        self.health_date.pack(side="left", padx=5)
+        self.health_date.insert(0, date.today().isoformat())
+        ttk.Button(frm_date, text="Today", command=lambda: self.health_date.delete(0, "end") or self.health_date.insert(0, date.today().isoformat())).pack(side="left", padx=5)
+
+        # Nutrition
+        grp_nut = ttk.LabelFrame(container, text="Proper Nutrition")
+        grp_nut.pack(fill="x", pady=8)
+        self.var_breakfast = tk.IntVar(value=0)
+        self.var_lunch = tk.IntVar(value=0)
+        self.var_dinner = tk.IntVar(value=0)
+        ttk.Checkbutton(grp_nut, text="Breakfast", variable=self.var_breakfast).grid(row=0, column=0, padx=4, pady=4, sticky="w")
+        ttk.Checkbutton(grp_nut, text="Lunch", variable=self.var_lunch).grid(row=0, column=1, padx=4, pady=4, sticky="w")
+        ttk.Checkbutton(grp_nut, text="Dinner", variable=self.var_dinner).grid(row=0, column=2, padx=4, pady=4, sticky="w")
+        ttk.Label(grp_nut, text="Nutrition Notes:").grid(row=1, column=0, sticky="nw", pady=(6, 2))
+        self.txt_nut_notes = scrolledtext.ScrolledText(grp_nut, height=3)
+        self.txt_nut_notes.grid(row=1, column=1, columnspan=3, sticky="ew", padx=5, pady=(6, 2))
+        grp_nut.columnconfigure(3, weight=1)
+
+        # Exercise
+        grp_ex = ttk.LabelFrame(container, text="Daily Exercise")
+        grp_ex.pack(fill="x", pady=8)
+        ttk.Label(grp_ex, text="Minutes:").grid(row=0, column=0, sticky="w")
+        self.ent_ex_minutes = ttk.Spinbox(grp_ex, from_=0, to=600, width=8)
+        self.ent_ex_minutes.grid(row=0, column=1, sticky="w", padx=4)
+        ttk.Label(grp_ex, text="Type:").grid(row=0, column=2, sticky="w", padx=(14, 0))
+        self.ent_ex_type = ttk.Entry(grp_ex)
+        self.ent_ex_type.grid(row=0, column=3, sticky="ew", padx=4)
+        grp_ex.columnconfigure(3, weight=1)
+
+        # Sleep
+        grp_sleep = ttk.LabelFrame(container, text="Getting Enough Sleep")
+        grp_sleep.pack(fill="x", pady=8)
+        ttk.Label(grp_sleep, text="Hours Slept:").grid(row=0, column=0, sticky="w")
+        self.ent_sleep_hours = ttk.Spinbox(grp_sleep, from_=0, to=24, increment=0.5, width=8)
+        self.ent_sleep_hours.grid(row=0, column=1, sticky="w", padx=4)
+
+        # Blood Pressure
+        grp_bp = ttk.LabelFrame(container, text="Monitoring Blood Pressure")
+        grp_bp.pack(fill="x", pady=8)
+        ttk.Label(grp_bp, text="Systolic (mmHg):").grid(row=0, column=0, sticky="w")
+        self.ent_bp_sys = ttk.Spinbox(grp_bp, from_=70, to=200, width=8)
+        self.ent_bp_sys.grid(row=0, column=1, sticky="w", padx=4)
+        ttk.Label(grp_bp, text="Diastolic (mmHg):").grid(row=0, column=2, sticky="w", padx=(12, 0))
+        self.ent_bp_dia = ttk.Spinbox(grp_bp, from_=40, to=130, width=8)
+        self.ent_bp_dia.grid(row=0, column=3, sticky="w", padx=4)
+        ttk.Label(grp_bp, text="Heart Rate (bpm):").grid(row=0, column=4, sticky="w", padx=(12, 0))
+        self.ent_hr = ttk.Spinbox(grp_bp, from_=30, to=200, width=8)
+        self.ent_hr.grid(row=0, column=5, sticky="w", padx=4)
+        grp_bp.columnconfigure(6, weight=1)
+
+        # Custom health parameters
+        grp_custom = ttk.LabelFrame(container, text="Custom Health Parameters")
+        grp_custom.pack(fill="both", pady=8, expand=True)
+        self.custom_param_widgets = []  # tuples: (param_id, name, type, entry_widget)
+        self.render_custom_param_inputs(grp_custom)
+
+        frm_add = ttk.Frame(grp_custom)
+        frm_add.pack(fill="x", pady=(8, 0))
+        ttk.Label(frm_add, text="Add Parameter:").pack(side="left")
+        self.ent_new_param = ttk.Entry(frm_add, width=24)
+        self.ent_new_param.pack(side="left", padx=6)
+        self.cmb_new_param_type = ttk.Combobox(frm_add, values=["numeric", "text"], width=8, state="readonly")
+        self.cmb_new_param_type.set("numeric")
+        self.cmb_new_param_type.pack(side="left")
+        ttk.Button(frm_add, text="Add", command=self.add_custom_param).pack(side="left", padx=6)
+
+        ttk.Button(container, text="Save Health Log", command=self.save_health_log).pack(anchor="e", pady=8)
+
+    def render_custom_param_inputs(self, parent):
+        # clear previous (keep Add controls; place inputs above)
+        for w in parent.pack_slaves():
+            if isinstance(w, ttk.Frame):  # Add controls frame
+                continue
+        # Grid container for params
+        frm_list = ttk.Frame(parent)
+        frm_list.pack(fill="x", pady=6)
+        self.custom_param_widgets.clear()
+        for idx, p in enumerate(self.custom_params):
+            ttk.Label(frm_list, text=f"{p['name']} ({p['type']}):").grid(row=idx, column=0, sticky="w", pady=2)
+            if p["type"] == "numeric":
+                ent = ttk.Entry(frm_list, width=12)
+            else:
+                ent = ttk.Entry(frm_list, width=32)
+            ent.grid(row=idx, column=1, sticky="w", padx=5)
+            self.custom_param_widgets.append((p["id"], p["name"], p["type"], ent))
+        frm_list.columnconfigure(1, weight=1)
+
+    def add_custom_param(self):
+        name = (self.ent_new_param.get() or "").strip()
+        ptype = self.cmb_new_param_type.get()
+        if not name:
+            messagebox.showerror("Name Required", "Please enter a parameter name.")
+            return
+        cur = self.conn.cursor()
+        try:
+            cur.execute("INSERT INTO custom_parameters(user_id, name, type) VALUES(?,?,?)",
+                        (self.user_id, name, ptype))
+            self.conn.commit()
+        except sqlite3.IntegrityError:
+            messagebox.showerror("Exists", f"Parameter '{name}' already exists.")
+            return
+        self.load_custom_params()
+        for w in self.tab_health.winfo_children():
+            w.destroy()
+        self.build_health_tab()
+        messagebox.showinfo("Added", f"Custom parameter '{name}' added.")
+
+    def save_health_log(self):
+        d = (self.health_date.get() or "").strip()
+        try:
+            datetime.fromisoformat(d)
+        except Exception:
+            messagebox.showerror("Invalid Date", "Please enter a valid date in YYYY-MM-DD format.")
+            return
+
+        cur = self.conn.cursor()
+        notes = self.txt_nut_notes.get("1.0", "end").strip()
+        ex_min = self._to_int(self.ent_ex_minutes.get())
+        slp = self._to_float(self.ent_sleep_hours.get())
+        sys_ = self._to_int(self.ent_bp_sys.get())
+        dia_ = self._to_int(self.ent_bp_dia.get())
+        hr_ = self._to_int(self.ent_hr.get())
+        ex_type = (self.ent_ex_type.get() or "").strip()
+
+        try:
+            cur.execute("""
+            INSERT INTO health_logs(user_id, date, nutrition_breakfast, nutrition_lunch, nutrition_dinner,
+                nutrition_notes, exercise_minutes, exercise_type, sleep_hours, bp_systolic, bp_diastolic, heart_rate)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(user_id, date) DO UPDATE SET
+                nutrition_breakfast=excluded.nutrition_breakfast,
+                nutrition_lunch=excluded.nutrition_lunch,
+                nutrition_dinner=excluded.nutrition_dinner,
+                nutrition_notes=excluded.nutrition_notes,
+                exercise_minutes=excluded.exercise_minutes,
+                exercise_type=excluded.exercise_type,
+                sleep_hours=excluded.sleep_hours,
+                bp_systolic=excluded.bp_systolic,
+                bp_diastolic=excluded.bp_diastolic,
+                heart_rate=excluded.heart_rate
+            """, (self.user_id, d, self.var_breakfast.get(), self.var_lunch.get(), self.var_dinner.get(), notes,
+                  ex_min, ex_type, slp, sys_, dia_, hr_))
+            # Save custom param values
+            for pid, pname, ptype, ent in self.custom_param_widgets:
+                val = (ent.get() or "").strip()
+                if val == "":
+                    continue
+                cur.execute("INSERT INTO custom_values(user_id, date, param_id, value) VALUES(?,?,?,?)",
+                            (self.user_id, d, pid, val))
+            self.conn.commit()
+        except Exception as e:
+            messagebox.showerror("Error", f"Failed to save health log:\n{e}")
+            return
+
+        messagebox.showinfo("Saved", f"Health log saved for {d}.")
+
+    # ---------- Study Tab ----------
+    def build_study_tab(self):
+        container = ttk.Frame(self.tab_study, padding=8)
+        container.pack(fill="both", expand=True)
+
+        # Manage Subjects
+        frm_subj = ttk.LabelFrame(container, text="Subjects")
+        frm_subj.pack(side="left", fill="y", padx=(0, 8))
+        self.list_subjects = tk.Listbox(frm_subj, height=14)
+        self.list_subjects.pack(fill="both", expand=True, padx=6, pady=6)
+        self.refresh_subject_listbox()
+        frm_sbtn = ttk.Frame(frm_subj)
+        frm_sbtn.pack(fill="x", pady=(0, 6))
+        self.ent_new_subject = ttk.Entry(frm_sbtn)
+        self.ent_new_subject.pack(side="left", padx=4)
+        ttk.Button(frm_sbtn, text="Add", command=self.add_subject).pack(side="left")
+        ttk.Button(frm_sbtn, text="Remove", command=self.remove_subject).pack(side="left", padx=4)
+
+        # Daily Study Logger
+        frm_log = ttk.LabelFrame(container, text="Daily Study - Log Work & Comments")
+        frm_log.pack(side="left", fill="both", expand=True)
+
+        frm_date = ttk.Frame(frm_log)
+        frm_date.pack(fill="x", pady=6)
+        ttk.Label(frm_date, text="Date (YYYY-MM-DD):").pack(side="left")
+        self.study_date = ttk.Entry(frm_date, width=15)
+        self.study_date.pack(side="left", padx=5)
+        self.study_date.insert(0, date.today().isoformat())
+        ttk.Button(frm_date, text="Today", command=lambda: self.study_date.delete(0, "end") or self.study_date.insert(0, date.today().isoformat())).pack(side="left", padx=5)
+
+        frm_fields = ttk.Frame(frm_log)
+        frm_fields.pack(fill="x", pady=6)
+        ttk.Label(frm_fields, text="Subject:").grid(row=0, column=0, sticky="w")
+        self.cmb_subject = ttk.Combobox(frm_fields, values=[s["name"] for s in self.subjects], state="readonly")
+        self.cmb_subject.grid(row=0, column=1, sticky="w", padx=5)
+        ttk.Label(frm_fields, text="Hours:").grid(row=0, column=2, sticky="w", padx=(18, 0))
+        self.ent_study_hours = ttk.Spinbox(frm_fields, from_=0, to=16, increment=0.5, width=8)
+        self.ent_study_hours.grid(row=0, column=3, sticky="w", padx=4)
+        frm_fields.columnconfigure(4, weight=1)
+
+        ttk.Label(frm_log, text="Comments / Work Done (subject-wise):").pack(anchor="w")
+        self.txt_study_comments = scrolledtext.ScrolledText(frm_log, height=8)
+        self.txt_study_comments.pack(fill="both", expand=True, padx=6, pady=6)
+
+        ttk.Button(frm_log, text="Save Study Log", command=self.save_study_log).pack(anchor="e", padx=6, pady=8)
+
+    def refresh_subject_listbox(self):
+        self.list_subjects.delete(0, "end")
+        for s in self.subjects:
+            self.list_subjects.insert("end", s["name"])
+
+    def add_subject(self):
+        name = (self.ent_new_subject.get() or "").strip()
+        if not name:
+            messagebox.showerror("Name Required", "Please enter subject name.")
+            return
+        cur = self.conn.cursor()
+        try:
+            cur.execute("INSERT INTO subjects(user_id, name) VALUES(?,?)", (self.user_id, name))
+            self.conn.commit()
+        except sqlite3.IntegrityError:
+            messagebox.showerror("Exists", f"Subject '{name}' already exists.")
+            return
+        self.load_subjects()
+        self.refresh_subject_listbox()
+        self.cmb_subject["values"] = [s["name"] for s in self.subjects]
+        self.ent_new_subject.delete(0, "end")
+
+    def remove_subject(self):
+        sel = self.list_subjects.curselection()
+        if not sel:
+            messagebox.showwarning("No Selection", "Please select a subject to remove.")
+            return
+        name = self.list_subjects.get(sel[0])
+        sid = next((s["id"] for s in self.subjects if s["name"] == name), None)
+        if not sid:
+            messagebox.showerror("Error", "Subject not found.")
+            return
+        if not messagebox.askyesno("Confirm", f"Remove subject '{name}'?"):
+            return
+        cur = self.conn.cursor()
+        cur.execute("DELETE FROM subjects WHERE user_id=? AND id=?", (self.user_id, sid))
+        self.conn.commit()
+        self.load_subjects()
+        self.refresh_subject_listbox()
+        self.cmb_subject["values"] = [s["name"] for s in self.subjects]
+
+    def save_study_log(self):
+        d = (self.study_date.get() or "").strip()
+        try:
+            datetime.fromisoformat(d)
+        except Exception:
+            messagebox.showerror("Invalid Date", "Please enter a valid date in YYYY-MM-DD format.")
+            return
+        subj_name = self.cmb_subject.get()
+        if not subj_name:
+            messagebox.showerror("Subject Required", "Please select a subject.")
+            return
+        sid = next((s["id"] for s in self.subjects if s["name"] == subj_name), None)
+        if not sid:
+            messagebox.showerror("Error", "Selected subject not found.")
+            return
+        hours = self._to_float(self.ent_study_hours.get())
+        comments = self.txt_study_comments.get("1.0", "end").strip()
+
+        cur = self.conn.cursor()
+        try:
+            cur.execute("""
+            INSERT INTO study_logs(user_id, date, subject_id, hours, comments) VALUES(?,?,?,?,?)
+            """, (self.user_id, d, sid, hours, comments))
+            self.conn.commit()
+        except Exception as e:
+            messagebox.showerror("Error", f"Failed to save study log:\n{e}")
+            return
+        messagebox.showinfo("Saved", f"Study log saved for {d} ({subj_name}).")
+        self.txt_study_comments.delete("1.0", "end")
+
+    # ---------- Dashboard Tab ----------
+    def build_dashboard_tab(self):
+        container = ttk.Frame(self.tab_dash, padding=8)
+        container.pack(fill="both", expand=True)
+
+        # Summary frame
+        self.frm_summary = ttk.LabelFrame(container, text="Summary")
+        self.frm_summary.pack(fill="x", pady=6)
+        self.lbl_summary = ttk.Label(self.frm_summary, text="", justify="left")
+        self.lbl_summary.pack(fill="x", padx=6, pady=6)
+
+        # Charts frame
+        self.frm_charts = ttk.LabelFrame(container, text="Charts (if matplotlib installed)")
+        self.frm_charts.pack(fill="both", expand=True, pady=6)
+
+        btns = ttk.Frame(container)
+        btns.pack(fill="x")
+        ttk.Button(btns, text="Refresh Dashboard", command=self.refresh_dashboard).pack(side="right")
+
+        self.refresh_dashboard()
+
+    def refresh_dashboard(self):
+        # Summary
+        cur = self.conn.cursor()
+        # Study - last 7 days total hours
+        cur.execute("""
+        SELECT date, SUM(hours) FROM study_logs WHERE user_id=?
+        GROUP BY date ORDER BY date DESC LIMIT 7
+        """, (self.user_id,))
+        study7 = cur.fetchall()
+        total_hours_7 = sum([r[1] or 0 for r in study7])
+
+        # Sleep - last 7 days average
+        cur.execute("""
+        SELECT sleep_hours FROM health_logs WHERE user_id=? ORDER BY date DESC LIMIT 7
+        """, (self.user_id,))
+        sleep7 = [r[0] for r in cur.fetchall() if r[0] is not None]
+        avg_sleep_7 = round(sum(sleep7) / len(sleep7), 2) if sleep7 else 0
+
+        # Latest BP
+        cur.execute("""
+        SELECT date, bp_systolic, bp_diastolic, heart_rate FROM health_logs WHERE user_id=? AND
+               bp_systolic IS NOT NULL AND bp_diastolic IS NOT NULL
+        ORDER BY date DESC LIMIT 1
+        """, (self.user_id,))
+        bp_row = cur.fetchone()
+        if bp_row:
+            bp_text = f"{bp_row[1]}/{bp_row[2]} mmHg (HR: {bp_row[3] or 'NA'} bpm) on {bp_row[0]}"
+        else:
+            bp_text = "No BP data yet"
+
+        # Number of study entries in last 7 days
+        cur.execute("""
+        SELECT COUNT(*) FROM study_logs WHERE user_id=? AND date >= date('now','-6 day')
+        """, (self.user_id,))
+        n_study = cur.fetchone()[0]
+
+        sum_text = (
+            f"Last 7 days:\n"
+            f"• Total Study Hours: {total_hours_7}\n"
+            f"• Average Sleep Hours: {avg_sleep_7}\n"
+            f"• Latest Blood Pressure: {bp_text}\n"
+            f"• Study Logs (last 7 days): {n_study}"
+        )
+        self.lbl_summary.config(text=sum_text)
+
+        # Charts
+        for w in self.frm_charts.winfo_children():
+            w.destroy()
+        if not HAS_MPL:
+            ttk.Label(self.frm_charts, text="matplotlib not installed — charts unavailable").pack(pady=10)
+            return
+
+        # Chart 1: Study hours over last 7 dates
+        dates = [r[0] for r in study7][::-1]
+        hours = [r[1] for r in study7][::-1]
+        if not dates:
+            dates = [date.today().isoformat()]
+            hours = [0]
+
+        fig = Figure(figsize=(7.5, 2.8), dpi=100)
+        ax = fig.add_subplot(111)
+        ax.plot(dates, hours, marker='o', color='#2e6fbb')
+        ax.set_title("Study Hours (Last 7 entries by date)")
+        ax.set_ylabel("Hours")
+        ax.set_xlabel("Date")
+        ax.grid(True, alpha=0.3)
+
+        canvas = FigureCanvasTkAgg(fig, master=self.frm_charts)
+        canvas.draw()
+        canvas.get_tk_widget().pack(fill="x", padx=6, pady=6)
+
+        # Chart 2: Sleep hours distrib (last 7)
+        fig2 = Figure(figsize=(7.5, 2.8), dpi=100)
+        ax2 = fig2.add_subplot(111)
+        if sleep7:
+            ax2.bar([f"D-{i}" for i in range(len(sleep7))], sleep7, color='#67b06f')
+            ax2.set_title("Sleep Hours (Last 7 entries)")
+            ax2.set_ylabel("Hours")
+            ax2.set_xlabel("Recent Entries")
+            ax2.grid(True, axis='y', alpha=0.3)
+        else:
+            ax2.text(0.5, 0.5, "No recent sleep data", ha='center', va='center')
+        canvas2 = FigureCanvasTkAgg(fig2, master=self.frm_charts)
+        canvas2.draw()
+        canvas2.get_tk_widget().pack(fill="x", padx=6, pady=6)
+
+    # ---------- Export Tab ----------
+    def build_export_tab(self):
+        container = ttk.Frame(self.tab_export, padding=8)
+        container.pack(fill="both", expand=True)
+
+        grp1 = ttk.LabelFrame(container, text="Download All Data")
+        grp1.pack(fill="x", pady=6)
+        ttk.Button(grp1, text="Export All Tables to CSVs", command=self.export_all_csv).pack(side="left", padx=6, pady=6)
+        ttk.Button(grp1, text="Export All to Excel (if pandas available)", command=self.export_all_excel).pack(side="left", padx=6, pady=6)
+
+        grp2 = ttk.LabelFrame(container, text="Download Daily Routine")
+        grp2.pack(fill="x", pady=6)
+        ttk.Label(grp2, text="Date (YYYY-MM-DD):").pack(side="left")
+        self.export_date = ttk.Entry(grp2, width=15)
+        self.export_date.pack(side="left", padx=6)
+        self.export_date.insert(0, date.today().isoformat())
+        ttk.Button(grp2, text="Export Daily Routine to CSV", command=self.export_daily_csv).pack(side="left", padx=6)
+        ttk.Button(grp2, text="Export Daily Routine to PDF", command=self.export_daily_pdf).pack(side="left", padx=6)
+
+    def export_all_csv(self):
+        folder = filedialog.askdirectory(title="Select folder to export CSV files")
+        if not folder:
+            return
+        try:
+            cur = self.conn.cursor()
+            tables = ["users", "health_logs", "custom_parameters", "custom_values", "subjects", "study_logs"]
+            for t in tables:
+                cur.execute(f"PRAGMA table_info({t})")
+                cols = [r[1] for r in cur.fetchall()]
+                cur.execute(f"SELECT * FROM {t} WHERE user_id=? OR ?=0", (self.user_id, 0 if t == "users" else 1))
+                # For users table, user_id doesn't exist; filter by id=user_id
+                rows = []
+                if t == "users":
+                    cur.execute("SELECT * FROM users WHERE id=?", (self.user_id,))
+                    rows = cur.fetchall()
+                else:
+                    cur.execute(f"SELECT * FROM {t} WHERE user_id=?", (self.user_id,))
+                    rows = cur.fetchall()
+                path = os.path.join(folder, f"{t}.csv")
+                with open(path, "w", newline="", encoding="utf-8") as f:
+                    writer = csv.writer(f)
+                    writer.writerow(cols)
+                    writer.writerows(rows)
+            messagebox.showinfo("Exported", f"CSV files saved to {folder}")
+        except Exception as e:
+            messagebox.showerror("Error", f"Failed to export CSVs:\n{e}")
+
+    def export_all_excel(self):
+        if not HAS_PANDAS:
+            messagebox.showwarning("Pandas Missing", "pandas/openpyxl not installed. Install to use Excel export.")
+            return
+        path = filedialog.asksaveasfilename(
+            title="Save Excel File",
+            defaultextension=".xlsx",
+            filetypes=[("Excel Workbook", "*.xlsx")]
+        )
+        if not path:
+            return
+        try:
+            dfs = {}
+            cur = self.conn.cursor()
+            # Users
+            df_users = pd.read_sql_query(f"SELECT * FROM users WHERE id={self.user_id}", self.conn)
+            dfs["users"] = df_users
+            # Other tables by user_id
+            for t in ["health_logs", "custom_parameters", "custom_values", "subjects", "study_logs"]:
+                df = pd.read_sql_query(f"SELECT * FROM {t} WHERE user_id={self.user_id}", self.conn)
+                dfs[t] = df
+            with pd.ExcelWriter(path, engine="openpyxl") as writer:
+                for name, df in dfs.items():
+                    df.to_excel(writer, index=False, sheet_name=name[:31])
+            messagebox.showinfo("Exported", f"Excel exported: {path}")
+        except Exception as e:
+            messagebox.showerror("Error", f"Failed to export Excel:\n{e}")
+
+    def export_daily_csv(self):
+        d = (self.export_date.get() or "").strip()
+        try:
+            datetime.fromisoformat(d)
+        except Exception:
+            messagebox.showerror("Invalid Date", "Please enter a valid date in YYYY-MM-DD format.")
+            return
+        path = filedialog.asksaveasfilename(
+            title="Save Daily Routine CSV",
+            defaultextension=".csv",
+            filetypes=[("CSV", "*.csv")]
+        )
+        if not path:
+            return
+        try:
+            cur = self.conn.cursor()
+            # Health log
+            cur.execute("SELECT * FROM health_logs WHERE user_id=? AND date=?", (self.user_id, d))
+            hrow = cur.fetchone()
+            cur.execute("PRAGMA table_info(health_logs)")
+            hcols = [r[1] for r in cur.fetchall()]
+            # Custom values
+            cur.execute("""
+            SELECT cp.name, cp.type, cv.value FROM custom_values cv
+            JOIN custom_parameters cp ON cp.id=cv.param_id
+            WHERE cv.user_id=? AND cv.date=?
+            """, (self.user_id, d))
+            cust = cur.fetchall()
+            # Study logs
+            cur.execute("""
+            SELECT s.name, sl.hours, sl.comments FROM study_logs sl
+            JOIN subjects s ON s.id=sl.subject_id
+            WHERE sl.user_id=? AND sl.date=?
+            """, (self.user_id, d))
+            study = cur.fetchall()
+
+            with open(path, "w", newline="", encoding="utf-8") as f:
+                w = csv.writer(f)
+                w.writerow(["Section", "Field", "Value"])
+                w.writerow(["Date", "Date", d])
+                w.writerow([])
+                w.writerow(["Health", "Nutrition Breakfast", (hrow[hcols.index("nutrition_breakfast")] if hrow else "")])
+                w.writerow(["Health", "Nutrition Lunch", (hrow[hcols.index("nutrition_lunch")] if hrow else "")])
+                w.writerow(["Health", "Nutrition Dinner", (hrow[hcols.index("nutrition_dinner")] if hrow else "")])
+                w.writerow(["Health", "Nutrition Notes", (hrow[hcols.index("nutrition_notes")] if hrow else "")])
+                w.writerow(["Health", "Exercise Minutes", (hrow[hcols.index("exercise_minutes")] if hrow else "")])
+                w.writerow(["Health", "Exercise Type", (hrow[hcols.index("exercise_type")] if hrow else "")])
+                w.writerow(["Health", "Sleep Hours", (hrow[hcols.index("sleep_hours")] if hrow else "")])
+                w.writerow(["Health", "BP Systolic", (hrow[hcols.index("bp_systolic")] if hrow else "")])
+                w.writerow(["Health", "BP Diastolic", (hrow[hcols.index("bp_diastolic")] if hrow else "")])
+                w.writerow(["Health", "Heart Rate", (hrow[hcols.index("heart_rate")] if hrow else "")])
+                w.writerow([])
+                w.writerow(["Health (Custom)", "Parameter", "Value"])
+                for n, t, v in cust:
+                    w.writerow(["Custom", f"{n} ({t})", v])
+                w.writerow([])
+                w.writerow(["Study", "Subject", "Hours / Comments"])
+                for sname, hours, comments in study:
+                    w.writerow(["Study", sname, f"Hours: {hours}; Comments: {comments}"])
+            messagebox.showinfo("Exported", f"Daily routine exported to {path}")
+        except Exception as e:
+            messagebox.showerror("Error", f"Failed to export daily CSV:\n{e}")
+
+    def export_daily_pdf(self):
+        if not HAS_RL:
+            messagebox.showwarning("ReportLab Missing", "reportlab not installed. Install to export PDF.")
+            return
+        d = (self.export_date.get() or "").strip()
+        try:
+            datetime.fromisoformat(d)
+        except Exception:
+            messagebox.showerror("Invalid Date", "Please enter a valid date in YYYY-MM-DD format.")
+            return
+        path = filedialog.asksaveasfilename(
+            title="Save Daily Routine PDF",
+            defaultextension=".pdf",
+            filetypes=[("PDF", "*.pdf")]
+        )
+        if not path:
+            return
+        try:
+            cur = self.conn.cursor()
+            # Load data
+            cur.execute("SELECT * FROM health_logs WHERE user_id=? AND date=?", (self.user_id, d))
+            hrow = cur.fetchone()
+            cur.execute("PRAGMA table_info(health_logs)")
+            hcols = [r[1] for r in cur.fetchall()]
+
+            cur.execute("""
+            SELECT cp.name, cp.type, cv.value FROM custom_values cv
+            JOIN custom_parameters cp ON cp.id=cv.param_id
+            WHERE cv.user_id=? AND cv.date=?
+            """, (self.user_id, d))
+            cust = cur.fetchall()
+
+            cur.execute("""
+            SELECT s.name, sl.hours, sl.comments FROM study_logs sl
+            JOIN subjects s ON s.id=sl.subject_id
+            WHERE sl.user_id=? AND sl.date=?
+            """, (self.user_id, d))
+            study = cur.fetchall()
+
+            c = rl_canvas.Canvas(path, pagesize=A4)
+            W, H = A4
+            x, y = 2 * cm, H - 2 * cm
+
+            def write_line(text, font="Helvetica", size=11, dy=14):
+                nonlocal y
+                c.setFont(font, size)
+                c.drawString(x, y, text)
+                y -= dy
+                if y < 2 * cm:
+                    c.showPage()
+                    y = H - 2 * cm
+
+            write_line("Daily Routine Summary", "Helvetica-Bold", 14, 18)
+            write_line(f"Student: {self.user_profile['name']} | Mobile: {self.user_profile['mobile']}")
+            write_line(f"School: {self.user_profile['school'] or ''}, District: {self.user_profile['district'] or ''}, State: {self.user_profile['state'] or ''}")
+            write_line(f"Date: {d}")
+            write_line("")
+
+            write_line("Health", "Helvetica-Bold", 12, 16)
+            def hget(col):
+                if not hrow: return ""
+                return hrow[hcols.index(col)]
+            write_line(f"• Meals: Breakfast={hget('nutrition_breakfast')}, Lunch={hget('nutrition_lunch')}, Dinner={hget('nutrition_dinner')}")
+            write_line(f"• Nutrition Notes: {hget('nutrition_notes')}")
+            write_line(f"• Exercise: {hget('exercise_minutes')} min | Type: {hget('exercise_type')}")
+            write_line(f"• Sleep: {hget('sleep_hours')} hours")
+            write_line(f"• Blood Pressure: {hget('bp_systolic')}/{hget('bp_diastolic')} mmHg | HR: {hget('heart_rate')} bpm")
+            if cust:
+                write_line("• Custom Parameters:", "Helvetica-Bold", 11, 14)
+                for n, t, v in cust:
+                    write_line(f"   - {n} ({t}): {v}", "Helvetica", 11, 14)
+
+            write_line("")
+            write_line("Study", "Helvetica-Bold", 12, 16)
+            if not study:
+                write_line("• No study logs for this date.")
+            else:
+                for sname, hours, comments in study:
+                    write_line(f"• {sname}: {hours} hours")
+                    if comments:
+                        # wrap comments
+                        wrap = []
+                        line = ""
+                        for word in comments.split():
+                            if len(line) + len(word) + 1 < 90:
+                                line += (" " if line else "") + word
+                            else:
+                                wrap.append(line)
+                                line = word
+                        if line:
+                            wrap.append(line)
+                        for wline in wrap:
+                            write_line(f"   - {wline}", "Helvetica", 11, 14)
+            c.showPage()
+            c.save()
+            messagebox.showinfo("Exported", f"PDF exported: {path}")
+        except Exception as e:
+            messagebox.showerror("Error", f"Failed to export daily PDF:\n{e}")
+
+    # ---------- Helpers ----------
+    @staticmethod
+    def _to_int(val):
+        try:
+            return int(float(val))
+        except Exception:
+            return None
+
+    @staticmethod
+    def _to_float(val):
+        try:
+            return float(val)
+        except Exception:
+            return None
+
+
+if __name__ == "__main__":
+    init_db()
+    app = RoutineApp()
+    try:
+        app.mainloop()
+    except KeyboardInterrupt:
+        pass
+``
